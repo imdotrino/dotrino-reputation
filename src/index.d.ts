@@ -1,5 +1,6 @@
 export interface ReputationClientOptions {
-  signData: (data: object) => Promise<string>
+  /** Firma de la bóveda (`id.signData`): el paquete firmado, con la cadena (vault >= 0.84). */
+  signData: (data: object) => Promise<{ signature: string; publickey: string; chain: object[] }>
   getPublicKeyJwk: () => Promise<string>
   baseUrl?: string
   fetch?: typeof fetch
