@@ -22,6 +22,11 @@ const db = require('./db.js');
 const { verifySignature, verifySignedBy, canonicalStringify, pubkeyId, samePubkey, verifyReceipt, sha256hex } = require('./signature.js');
 const rl = require('./rateLimiter.js');
 
+/**
+ * @typedef {import('node:http').IncomingMessage} Req
+ * @typedef {import('node:http').ServerResponse} Res
+ */
+
 const PORT = Number(process.env.PORT || 8091);
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const CLOCK_SKEW_MS = Number(process.env.REP_CLOCK_SKEW_MS || 5 * 60 * 1000);
@@ -34,10 +39,17 @@ const CLOCK_SKEW_MS = Number(process.env.REP_CLOCK_SKEW_MS || 5 * 60 * 1000);
  */
 const AUDIENCES = (process.env.REP_AUDIENCE || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
 /** ¿Viene dirigido a mí? Se mira antes que la firma: una firma válida para otro no es para mí. */
+/** @param {any} data  el sobre tal como llegó */
 const isForMe = (data) => typeof data?.aud === 'string' && AUDIENCES.includes(data.aud.replace(/\/+$/, ''));
 const MAX_BODY = 32 * 1024;          // sobres con recibo pueden ser algo más grandes
 const MAX_QUERY_LIMIT = 500;
 
+/**
+ * @param {Res} res
+ * @param {number} status
+ * @param {unknown} obj
+ * @param {Record<string, string>} [extraHeaders]
+ */
 function send(res, status, obj, extraHeaders) {
     const body = JSON.stringify(obj);
     res.writeHead(status, {
@@ -51,10 +63,17 @@ function send(res, status, obj, extraHeaders) {
     res.end(body);
 }
 
+/**
+ * El cuerpo JSON de la petición.
+ * @param {Req} req
+ * @returns {Promise<any>}  sin validar: cada ruta lo comprueba campo a campo
+ */
 function readBody(req) {
     return new Promise((resolve, reject) => {
-        let size = 0; const chunks = [];
-        req.on('data', c => {
+        let size = 0;
+        /** @type {Buffer[]} */
+        const chunks = [];
+        req.on('data', (/** @type {Buffer} */ c) => {
             size += c.length;
             if (size > MAX_BODY) { reject(new Error('body too large')); req.destroy(); return; }
             chunks.push(c);
@@ -67,6 +86,10 @@ function readBody(req) {
     });
 }
 
+/**
+ * @param {unknown} ts
+ * @param {number} now
+ */
 function freshEnough(ts, now) {
     return typeof ts === 'number' && Math.abs(now - ts) <= CLOCK_SKEW_MS;
 }
@@ -76,26 +99,41 @@ function freshEnough(ts, now) {
 // Nombre de un indicador (canal): slug corto. La misma regla vive en src/slug.js; el
 // servidor se construye aparte (contexto ./server) y no puede importar de allí.
 const SLUG = /^[a-z][a-z0-9_]{0,23}$/;
+/**
+ * @param {unknown} s
+ * @returns {s is string}
+ */
 const isSlug = (s) => typeof s === 'string' && SLUG.test(s);
 
 // Nombres: slug corto (isSlug). Valores: entero 0..5. Máx 12.
+/**
+ * @param {unknown} indicators
+ * @param {unknown} rating
+ * @returns {import('./types').Indicators | null}
+ */
 function normalizeIndicators(indicators, rating) {
+    /** @type {import('./types').Indicators} */
     const out = {};
     if (rating !== undefined) {
-        if (!Number.isInteger(rating) || rating < 0 || rating > 5) return null;
+        if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 0 || rating > 5) return null;
         out.confianza = rating;
     }
     if (indicators !== undefined) {
         if (!indicators || typeof indicators !== 'object' || Array.isArray(indicators)) return null;
         for (const [k, v] of Object.entries(indicators)) {
             if (!isSlug(k)) return null;
-            if (!Number.isInteger(v) || v < 0 || v > 5) return null;
+            if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 5) return null;
             out[k] = v;
         }
     }
     return Object.fromEntries(Object.entries(out).slice(0, 12));
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handlePut(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object') return send(res, 400, { error: 'missing data' });
@@ -144,6 +182,11 @@ async function handlePut(req, res, now) {
     return send(res, 200, { ok: true, txBound });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handleDelete(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object') return send(res, 400, { error: 'missing data' });
@@ -167,6 +210,11 @@ async function handleDelete(req, res, now) {
     return send(res, 200, { ok: true });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {URL} url
+ */
 async function handleGet(req, res, url) {
     const subject = url.searchParams.get('subject');
     if (!subject) return send(res, 400, { error: 'subject required (pubkey JWK)' });
@@ -177,7 +225,9 @@ async function handleGet(req, res, url) {
     // Se fusionan y deduplican por (emisor, canal), prefiriendo el registro nuevo.
     const fresh = await db.attestationsForSubject(sid, limit);
     const legacy = await db.ratingsForSubject(sid, limit);
+    /** @type {Set<string>} */
     const seen = new Set();
+    /** @type {import('./types').AttestationOut[]} */
     const out = [];
     for (const a of fresh) {
         const ch = Object.keys(a.indicators)[0];
@@ -197,6 +247,14 @@ async function handleGet(req, res, url) {
 
 // Atestación por CANAL independiente (tipo "atestación"): {op:'rate', subject,
 // issuer, channel, value, ts, notes?, receipt?}. Cada indicador su propio registro.
+/**
+ * @param {Res} res
+ * @param {number} now
+ * @param {any} data  el sobre tal como llegó: aquí se comprueba campo a campo
+ * @param {string | undefined} signature
+ * @param {unknown} signer
+ * @param {unknown} chain
+ */
 async function handleRate(res, now, data, signature, signer, chain) {
     const { subject, issuer, channel, value, ts } = data;
     if (typeof subject !== 'string' || typeof issuer !== 'string')
@@ -223,7 +281,8 @@ async function handleRate(res, now, data, signature, signer, chain) {
     await db.upsertAttestation({
         issuerId: pubkeyId(issuer), subjectId: pubkeyId(subject), channel, issuer, subject, value,
         notes: typeof data.notes === 'string' ? data.notes.slice(0, 280) : null,
-        ts, receipt: txBound ? data.receipt : null, txBound, signature, updatedAt: now
+        // `signature` ya pasó `verifySignedBy`: sin ella no se llega aquí.
+        ts, receipt: txBound ? data.receipt : null, txBound, signature: /** @type {string} */ (signature), updatedAt: now
     });
     return send(res, 200, { ok: true, channel, txBound });
 }
@@ -231,6 +290,11 @@ async function handleRate(res, now, data, signature, signer, chain) {
 // PUT /events — evento de un indicador DERIVADO, CO-FIRMADO por ambas partes:
 // { data:{op:'event', indicator, scope, a, b, outcome, ts}, sigA, sigB }. El server
 // computa el indicador (p.ej. ELO) y actualiza el valor derivado de a y b.
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handlePutEvent(req, res, now) {
     const { data, sigA, sigB, signerA, chainA, signerB, chainB } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object' || data.op !== 'event')
@@ -263,6 +327,11 @@ async function handlePutEvent(req, res, now) {
 }
 
 // GET /derived?player=<JWK>&indicator=<id>&scope=<id> — valor derivado actual.
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {URL} url
+ */
 async function handleGetDerived(req, res, url) {
     const player = url.searchParams.get('player');
     const indicator = url.searchParams.get('indicator');
@@ -277,6 +346,11 @@ async function handleGetDerived(req, res, url) {
 // sirve crudo; el ORDEN de relevancia lo pondera el CLIENTE (rankQuestions) por
 // la credibilidad de quienes responden (anti-sybil). question_id es
 // content-addressed: sha256(canónico {op:'question',subject,issuer,text,ts}).
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handlePutQuestion(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object' || data.op !== 'question')
@@ -301,6 +375,11 @@ async function handlePutQuestion(req, res, now) {
     return send(res, 200, { ok: true, questionId });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handleDeleteQuestion(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object' || data.op !== 'delquestion')
@@ -319,6 +398,11 @@ async function handleDeleteQuestion(req, res, now) {
     return send(res, 200, { ok: true, removed: removed > 0 });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {URL} url
+ */
 async function handleGetQuestions(req, res, url) {
     const subject = url.searchParams.get('subject');
     if (!subject) return send(res, 400, { error: 'subject required' });
@@ -328,6 +412,11 @@ async function handleGetQuestions(req, res, url) {
     return send(res, 200, { questions });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handlePutAnswer(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object' || data.op !== 'answer')
@@ -351,6 +440,11 @@ async function handlePutAnswer(req, res, now) {
     return send(res, 200, { ok: true });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
 async function handleDeleteAnswer(req, res, now) {
     const { data, signature, signer, chain } = (await readBody(req)) || {};
     if (!data || typeof data !== 'object' || data.op !== 'delanswer')
@@ -369,6 +463,11 @@ async function handleDeleteAnswer(req, res, now) {
     return send(res, 200, { ok: true, removed: removed > 0 });
 }
 
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {URL} url
+ */
 async function handleGetAnswers(req, res, url) {
     const questionId = url.searchParams.get('question');
     if (!questionId) return send(res, 400, { error: 'question required' });
@@ -381,6 +480,10 @@ async function handleGetAnswers(req, res, url) {
 /**
  * Cobra una petición de la clase `cls` ('read' | 'write') al limitador. Si no queda
  * cupo, contesta 429 con `retry-after` y devuelve true: la ruta no sigue.
+ * @param {Req} req
+ * @param {Res} res
+ * @param {import('./types').RateClass} cls
+ * @param {number} now
  */
 function rateLimited(req, res, cls, now) {
     const { allowed, retryAfter } = rl.take(cls, rl.clientIp(req), now);
@@ -392,7 +495,8 @@ function rateLimited(req, res, cls, now) {
 const server = http.createServer(async (req, res) => {
     const now = Date.now();
     try {
-        const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+        // Una petición que llega al servidor siempre trae `url` (solo falta en las que se crean a mano).
+        const url = new URL(/** @type {string} */ (req.url), `http://${req.headers.host || 'localhost'}`);
         if (req.method === 'OPTIONS') return send(res, 204, {});
         if (url.pathname === '/health') return send(res, 200, { ok: true });
 
@@ -432,7 +536,8 @@ const server = http.createServer(async (req, res) => {
             return send(res, 405, { error: 'method not allowed' });
         }
         return send(res, 404, { error: 'not found' });
-    } catch (err) {
+    } catch (thrown) {
+        const err = /** @type {Error | undefined} */ (thrown);
         const msg = err && err.message ? err.message : 'error';
         const status = (msg === 'body too large' || msg === 'invalid json') ? 400 : 500;
         return send(res, status, { error: msg });

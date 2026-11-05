@@ -3,5 +3,9 @@
 // puede importar de aquí.
 const SLUG = /^[a-z][a-z0-9_]{0,23}$/
 
-/** ¿Es `s` un nombre de indicador válido? */
+/**
+ * ¿Es `s` un nombre de indicador válido?
+ * @param {unknown} s
+ * @returns {s is string}
+ */
 export const isSlug = (s) => typeof s === 'string' && SLUG.test(s)

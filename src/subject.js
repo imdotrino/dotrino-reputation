@@ -22,7 +22,11 @@
 
 export const SUBJECT_TYPES = ['profile', 'domain', 'x', 'github', 'linkedin', 'email']
 
-/** sha256 hex con WebCrypto (navegador + Node 18+). */
+/**
+ * sha256 hex con WebCrypto (navegador + Node 18+).
+ * @param {unknown} str  se pasa a texto con `String()`
+ * @returns {Promise<string>}
+ */
 export async function sha256hex (str) {
   const subtle = globalThis.crypto && globalThis.crypto.subtle
   if (!subtle) throw new Error('reputation: WebCrypto not available (sha256)')
@@ -30,30 +34,44 @@ export async function sha256hex (str) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
 }
 
-/** ¿Parece un JWK P-256? (un perfil como sujeto es su JWK tal cual). */
+/**
+ * ¿Parece un JWK P-256? (un perfil como sujeto es su JWK tal cual).
+ * @param {unknown} s  el texto del JWK (otra cosa da false)
+ * @returns {boolean}
+ */
 export function isJwk (s) {
   try {
-    const j = JSON.parse(s)
+    const j = JSON.parse(/** @type {string} */ (s))
     return !!j && j.kty === 'EC' && j.crv === 'P-256' && !!j.x && !!j.y
   } catch (_) { return false }
 }
 
+/** @param {unknown} s */
 function stripScheme (s) { return String(s).trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '') }
 
+/**
+ * @param {unknown} v
+ * @returns {string}
+ */
 function normDomain (v) {
   let s = stripScheme(v)
   s = s.replace(/^www\./, '')
   s = s.split(/[/?#]/)[0]   // ruta/query/hash
-  s = s.split('@').pop()     // por si pegaron user@host
+  s = /** @type {string} */ (s.split('@').pop())     // por si pegaron user@host
   s = s.split(':')[0]        // puerto
   return s
 }
 
+/** @param {string} host */
 function isDomain (host) {
   return /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host)
 }
 
 // Extrae el handle de un valor que puede ser '@h', 'h' o una URL del servicio.
+/**
+ * @param {unknown} v
+ * @param {string[]} hosts
+ */
 function extractHandle (v, hosts) {
   let s = stripScheme(v).replace(/^www\./, '')
   for (const h of hosts) {
@@ -63,6 +81,7 @@ function extractHandle (v, hosts) {
   return s.replace(/^@+/, '')
 }
 
+/** @param {unknown} v */
 function normLinkedin (v) {
   const s = stripScheme(v).replace(/^www\./, '')
   const m = s.match(/linkedin\.com\/(?:in|company)\/([^/?#]+)/)
@@ -72,6 +91,8 @@ function normLinkedin (v) {
 
 /**
  * Codifica un sujeto a su referencia canónica. `type` ∈ SUBJECT_TYPES.
+ * @param {string} type
+ * @param {string} value
  * @returns {Promise<string>}
  */
 export async function subjectRef (type, value) {
@@ -113,6 +134,7 @@ export async function subjectRef (type, value) {
 /**
  * Descompone una referencia canónica para renderizar. El correo es `opaque`
  * (es un hash, no se puede revertir al correo original).
+ * @param {unknown} ref
  * @returns {{type:string, value:string, opaque?:boolean}}
  */
 export function parseSubjectRef (ref) {
@@ -141,6 +163,7 @@ export function parseSubjectRef (ref) {
  * pensando en LinkedIn calificaba a otro. Ahora devuelve null: que la app
  * pregunte de qué red es (un selector de tipo) en vez de adivinar.
  *
+ * @param {unknown} input
  * @returns {string|null} tipo inequívoco, o null si hay que preguntar
  */
 export function detectSubjectType (input) {

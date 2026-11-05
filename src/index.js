@@ -22,6 +22,24 @@ import { canonicalStringify } from './canonical.js'
 import { isJwk } from './subject.js'
 import { isSlug } from './slug.js'
 
+/**
+ * @typedef {import('./types.js').Attestation} Attestation
+ * @typedef {import('./types.js').Indicators} Indicators
+ * @typedef {import('./types.js').AggregateConfig} AggregateConfig
+ * @typedef {import('./types.js').AggregateResult} AggregateResult
+ * @typedef {import('./types.js').IndicatorScore} IndicatorScore
+ * @typedef {import('./types.js').Receipt} Receipt
+ * @typedef {import('./types.js').ReputationClient} ReputationClient
+ * @typedef {import('./types.js').ReputationClientOptions} ReputationClientOptions
+ * @typedef {import('./types.js').CoSignedEvent} CoSignedEvent
+ * @typedef {import('./types.js').Answer} Answer
+ * @typedef {import('./types.js').RankedQuestion} RankedQuestion
+ * @typedef {import('./types.js').DerivedEntry} DerivedEntry
+ * @typedef {(pk: string) => Promise<Attestation[]>} FetchRatings
+ * @typedef {(pk: string, depth?: number, visited?: Set<string>) => Promise<number>} Credibility
+ * @typedef {{ ts: number, value?: unknown, error?: unknown }} CacheEntry
+ */
+
 export { canonicalStringify } from './canonical.js'
 export { isSlug } from './slug.js'
 export {
@@ -33,11 +51,11 @@ export {
 const DEFAULT_BASE = 'https://rep.dotrino.com'
 
 /**
- * @param {object} opts
- * @param {(data:object)=>Promise<{signature:string, profileId:string, chain:object[]}>} opts.signData
- *   Firma del vault. Devuelve el PAQUETE, no solo la firma: quién firmó, a nombre de qué
- *   identidad, y la cadena que lo prueba.
- * @param {()=>Promise<string>} opts.getPublicKeyJwk
+ * @param {object} [opts]  `signData` y `getPublicKeyJwk` hacen falta (si no, lanza)
+ * @param {(data:object)=>Promise<import('./types.js').SignDataResult>} [opts.signData]
+ *   Firma del vault. Devuelve el PAQUETE, no solo la firma: quién firmó (`publickey`) y la
+ *   cadena que lo prueba (`chain`).
+ * @param {()=>Promise<string>} [opts.getPublicKeyJwk]
  *   MI IDENTIDAD, que es el `profileId` — no la llave de este aparato.
  *
  *   La diferencia no es cosmética: si pasas la del aparato, calificar desde el teléfono y
@@ -45,13 +63,18 @@ const DEFAULT_BASE = 'https://rep.dotrino.com'
  *   en vez de acumularse. La app lo saca de `identity.profileActa()`, no de `me.publickey`.
  * @param {string} [opts.baseUrl]                           default https://rep.dotrino.com
  * @param {typeof fetch} [opts.fetch]
+ * @returns {ReputationClient}
  */
 export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = DEFAULT_BASE, fetch: f } = {}) {
   if (typeof signData !== 'function' || typeof getPublicKeyJwk !== 'function') {
     throw new Error('dotrino-reputation: signData and getPublicKeyJwk are required (from the vault)')
   }
-  const doFetch = f || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null)
+  // Si queda en null, la línea siguiente lanza: de ahí en adelante siempre es un fetch.
+  const doFetch = /** @type {typeof fetch} */ (f || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null))
   if (!doFetch) throw new Error('dotrino-reputation: no fetch available; inject it in opts.fetch')
+  // Comprobadas arriba (si falta alguna, lanza).
+  const sign = signData
+  const issuerKey = getPublicKeyJwk
   const base = baseUrl.replace(/\/+$/, '')
   // PARA QUIÉN va lo que firmamos. Sale del `baseUrl`, no de una constante: quien
   // autohospeda su registro tiene otro destinatario, y con un valor fijo una atestación
@@ -82,10 +105,15 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
    * quien recibe pueda comprobar que ese firmante habla por esa identidad, sin preguntarle
    * a nadie.
    */
+  /**
+   * @param {Record<string, unknown>} base_
+   * @param {(data: Record<string, unknown>) => void} [extra]
+   */
   async function signRequest (base_, extra) {
-    const data = { ...base_, aud, issuer: await getPublicKeyJwk() }
+    /** @type {Record<string, unknown>} */
+    const data = { ...base_, aud, issuer: await issuerKey() }
     if (extra) extra(data)
-    const res = await signData(data)
+    const res = await sign(data)
     // AQUÍ HABÍA UN REPLIEGUE: si la firma venía como texto suelto (un vault viejo) se
     // mandaba sin cadena. Eso ya no vale nada —el registro rechaza lo que no puede
     // comprobar— y encima escondía el fallo real: se veía un 401 en vez de «tu vault no
@@ -104,6 +132,7 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }
   }
 
+  /** @param {Partial<import('./types.js').PublishRatingInput>} [input] */
   async function publishRating ({ subject, indicators, rating, notes, receipt, now } = {}) {
     if (typeof subject !== 'string' || !subject) throw new Error('subject required')
     const map = normalizeIndicators(indicators, rating)
@@ -125,10 +154,14 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
-  /** Retira MI atestación sobre `subject` (tombstone firmado). */
+  /**
+   * Retira MI atestación sobre `subject` (tombstone firmado).
+   * @param {{ subject?: string, now?: number }} [input]
+   */
   async function removeRating ({ subject, now } = {}) {
     const signed = await signRequest({ op: 'unrate', subject, ts: now ?? Date.now() })
-    ratingsCache.delete(subject) // mi atestación cambió → invalidá la lectura cacheada
+    // Sin `subject` el registro lo rechaza; borrar la clave `undefined` no hace nada.
+    ratingsCache.delete(/** @type {string} */ (subject)) // mi atestación cambió → invalidá la lectura cacheada
     return handle(await doFetch(`${base}/ratings`, {
       method: 'DELETE', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(signed)
@@ -145,7 +178,9 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
   // colapsa a UNA sola petición por sujeto.
   const RATINGS_TTL = 30_000      // ms — frescura de un resultado OK
   const RATINGS_NEG_TTL = 5_000   // ms — backoff tras un error
+  /** @type {Map<string, CacheEntry>} */
   const ratingsCache = new Map()    // subject -> { ts, value?|error? }
+  /** @type {Map<string, Promise<any>>} */
   const ratingsInflight = new Map() // subject -> Promise
 
   /**
@@ -153,7 +188,7 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
    * Cada una incluye el `issuer` (JWK) para que el cliente pueda re-verificar y
    * ponderar. Lectura pública. Memoizada (TTL corto) y deduplicada en vuelo.
    * @param {string} subject  pubkey JWK string
-   * @returns {Promise<{attestations:Array}>}
+   * @returns {Promise<{attestations: Attestation[]}>}
    */
   function getRatings (subject) {
     if (typeof subject !== 'string' || !subject) {
@@ -170,14 +205,14 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
    * el flood de bots desconocidos no mueve la aguja.
    *
    * @param {string} subject
-   * @param {object} cfg
-   * @param {(pk:string)=>Promise<number|null>} cfg.trustOf  mi confianza en pk: 0..1, o null si no tengo opinión. (1 para mí.)
-   * @param {(pk:string)=>Promise<Array>} [cfg.fetchRatings]  default = getRatings desempaquetado
-   * @param {string} [cfg.myPubkey]   mi JWK (credibilidad 1)
+   * @param {object} [cfg]  `trustOf` hace falta (si no, lanza)
+   * @param {(pk:string)=>Promise<number|null>} [cfg.trustOf]  mi confianza en pk: 0..1, o null si no tengo opinión. (1 para mí.)
+   * @param {FetchRatings} [cfg.fetchRatings]  default = getRatings desempaquetado
+   * @param {string | null} [cfg.myPubkey]   mi JWK (credibilidad 1)
    * @param {number} [cfg.maxDepth=2] saltos de confianza transitiva
    * @param {number} [cfg.decay=0.5]  factor por salto
    * @param {number} [cfg.minCredibility=0.05] umbral para contar una fuente como "de tu red"
-   * @returns {Promise<{score:number|null, confidence:number, trustedCount:number, rawCount:number, txBoundCount:number, samples:Array}>}
+   * @returns {Promise<AggregateResult>}
    */
   async function aggregateTrust (subject, cfg = {}) {
     const {
@@ -194,17 +229,25 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     // observador (fábrica compartida con credibilityOf/rankQuestions).
     const credibility = makeCredibility({ trustOf, fetchRatings, myPubkey, maxDepth, decay })
 
+    /** @type {Attestation[]} */
     let atts = []
     try { atts = await fetchRatings(subject) } catch (_) { atts = [] }
 
     // Acumuladores POR INDICADOR (la unión de los que aparezcan). Cada eje se
     // agrega igual: media ponderada por la credibilidad (anclada en confianza).
+    /** @type {Record<string, { weightedSum: number, totalW: number, trustedCount: number }>} */
     const acc = {} // indicador -> { weightedSum, totalW, trustedCount }
+    /**
+     * @param {string} k
+     * @param {number} cred
+     * @param {number} val
+     */
     const bump = (k, cred, val) => {
       const a = acc[k] || (acc[k] = { weightedSum: 0, totalW: 0, trustedCount: 0 })
       a.weightedSum += cred * val; a.totalW += cred; a.trustedCount++
     }
     let txBoundCount = 0
+    /** @type {AggregateResult['samples']} */
     const samples = []
     for (const a of atts) {
       if (!a || typeof a.issuer !== 'string') continue
@@ -221,6 +264,7 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     samples.sort((x, y) => y.credibility - x.credibility)
 
     // Resultado por indicador.
+    /** @type {Record<string, IndicatorScore>} */
     const indicators = {}
     for (const [k, a] of Object.entries(acc)) {
       indicators[k] = {
@@ -239,11 +283,13 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
 
   // ── Atestación por CANAL independiente (tipo "atestación") ─────────
   /** Publica MI atestación de UN indicador (canal) sobre `subject`: un registro
-   *  independiente firmado {op:'rate', subject, issuer, channel, value, ts}. */
+   *  independiente firmado {op:'rate', subject, issuer, channel, value, ts}.
+   * @param {{ subject?: string, channel?: string, value?: number, notes?: string, receipt?: Receipt, now?: number }} [input]
+   */
   async function rate ({ subject, channel, value, notes, receipt, now } = {}) {
     if (typeof subject !== 'string' || !subject) throw new Error('subject required')
     if (!isSlug(channel)) throw new Error('invalid channel (slug)')
-    if (!Number.isInteger(value) || value < 0 || value > 5) throw new Error('value must be an integer 0..5')
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 5) throw new Error('value must be an integer 0..5')
     const signed = await signRequest({ op: 'rate', subject, channel, value, ts: now ?? Date.now() }, (d) => {
       if (notes != null) d.notes = String(notes).slice(0, 280)
       if (receipt) d.receipt = receipt
@@ -257,7 +303,9 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
 
   // ── Indicadores DERIVADOS (tipo "derivado": elo, …) ────────────────
   /** Publica un evento CO-FIRMADO de un indicador derivado ({data,sigA,sigB}).
-   *  La co-firma se arma fuera (p.ej. el lobby). Idempotente por (indicator,scope,a,b,ts). */
+   *  La co-firma se arma fuera (p.ej. el lobby). Idempotente por (indicator,scope,a,b,ts).
+   * @param {Partial<CoSignedEvent>} [input]  todo hace falta: lo que falte, lanza
+   */
   async function reportEvent ({ data, sigA, sigB, signerA, chainA, signerB, chainB } = {}) {
     if (!data || typeof data !== 'object') throw new Error('data required')
     if (data.aud !== aud) throw new Error('dotrino-reputation: the event was signed for another registry (aud)')
@@ -275,7 +323,13 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
-  /** Valor derivado actual de un jugador → { value, count }. */
+  /**
+   * Valor derivado actual de un jugador → { value, count }.
+   * @param {string} player
+   * @param {string} indicator
+   * @param {string} [scope]
+   * @returns {Promise<DerivedEntry | null>}
+   */
   async function getDerived (player, indicator, scope = '') {
     if (!player || !indicator) return null
     try {
@@ -289,6 +343,8 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
    * Credibilidad de la opinión de `pk` para MÍ, en [0,1] — el mismo peso
    * anti-sybil que usa aggregateTrust, pero expuesto para ordenar listas
    * (respuestas, aportes) por reputación anclada en tu red.
+   * @param {string} pk
+   * @param {Partial<AggregateConfig>} [cfg]  `trustOf` hace falta (si no, lanza)
    */
   async function credibilityOf (pk, cfg = {}) {
     const {
@@ -301,13 +357,24 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
   }
 
   // ── Preguntas y respuestas sobre un sujeto ─────────────────────────
+  /** @type {Map<string, CacheEntry>} */
   const questionsCache = new Map()   // subject -> { ts, value?|error? }
+  /** @type {Map<string, Promise<any>>} */
   const questionsInflight = new Map()
+  /** @type {Map<string, CacheEntry>} */
   const answersCache = new Map()     // questionId -> { ts, value?|error? }
+  /** @type {Map<string, Promise<any>>} */
   const answersInflight = new Map()
 
   // Caché con TTL + caché negativa + dedup en vuelo, parametrizado por store (lo usan
   // getRatings, las preguntas y las respuestas).
+  /**
+   * @param {Map<string, CacheEntry>} cache
+   * @param {Map<string, Promise<any>>} inflight
+   * @param {string} key
+   * @param {() => string} urlBuilder
+   * @returns {Promise<any>}  el JSON de esa ruta del registro (la forma la da cada ruta)
+   */
   function memoGet (cache, inflight, key, urlBuilder) {
     const cached = cache.get(key)
     if (cached) {
@@ -328,7 +395,10 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     return p
   }
 
-  /** Publica MI pregunta sobre `subject` (firmada). → { ok, questionId }. */
+  /**
+   * Publica MI pregunta sobre `subject` (firmada). → { ok, questionId }.
+   * @param {{ subject?: string, text?: string, now?: number }} [input]
+   */
   async function postQuestion ({ subject, text, now } = {}) {
     if (typeof subject !== 'string' || !subject) throw new Error('subject required')
     const t = String(text ?? '').trim()
@@ -341,7 +411,10 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
-  /** Publica/reemplaza MI respuesta a una pregunta (una por perfil). → { ok }. */
+  /**
+   * Publica/reemplaza MI respuesta a una pregunta (una por perfil). → { ok }.
+   * @param {{ questionId?: string, text?: string, now?: number }} [input]
+   */
   async function postAnswer ({ questionId, text, now } = {}) {
     if (typeof questionId !== 'string' || !questionId) throw new Error('questionId required')
     const t = String(text ?? '').trim()
@@ -354,21 +427,32 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
-  /** Preguntas crudas sobre un sujeto (memoizada). → { questions: [...] }. */
+  /**
+   * Preguntas crudas sobre un sujeto (memoizada). → { questions: [...] }.
+   * @param {string} subject
+   * @returns {Promise<{ questions: import('./types.js').Question[] }>}
+   */
   function getQuestions (subject) {
     if (typeof subject !== 'string' || !subject) return Promise.reject(new Error('subject required'))
     return memoGet(questionsCache, questionsInflight, subject,
       () => `${base}/questions?${new URLSearchParams({ subject }).toString()}`)
   }
 
-  /** Respuestas crudas a una pregunta (memoizada). → { answers: [...] }. */
+  /**
+   * Respuestas crudas a una pregunta (memoizada). → { answers: [...] }.
+   * @param {string} questionId
+   * @returns {Promise<{ answers: Answer[] }>}
+   */
   function getAnswers (questionId) {
     if (typeof questionId !== 'string' || !questionId) return Promise.reject(new Error('questionId required'))
     return memoGet(answersCache, answersInflight, questionId,
       () => `${base}/answers?${new URLSearchParams({ question: questionId }).toString()}`)
   }
 
-  /** Retira MI pregunta (tombstone firmado; sólo el autor). */
+  /**
+   * Retira MI pregunta (tombstone firmado; sólo el autor).
+   * @param {{ questionId?: string, subject?: string, now?: number }} [input]
+   */
   async function removeQuestion ({ questionId, subject, now } = {}) {
     if (typeof questionId !== 'string' || !questionId) throw new Error('questionId required')
     const signed = await signRequest({ op: 'delquestion', questionId, ts: now ?? Date.now() })
@@ -379,7 +463,10 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
-  /** Retira MI respuesta a una pregunta (tombstone firmado). */
+  /**
+   * Retira MI respuesta a una pregunta (tombstone firmado).
+   * @param {{ questionId?: string, now?: number }} [input]
+   */
   async function removeAnswer ({ questionId, now } = {}) {
     if (typeof questionId !== 'string' || !questionId) throw new Error('questionId required')
     const signed = await signRequest({ op: 'delanswer', questionId, ts: now ?? Date.now() })
@@ -395,7 +482,9 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
    * en tu web-of-trust pesa más que millones de desconocidos. Reusa un solo
    * motor de credibilidad (cache compartido) para todas las preguntas.
    *
-   * @returns {Promise<Array<{ question, weight, weightedAnswerers, rawAnswerCount, answers }>>}
+   * @param {string} subject
+   * @param {Partial<AggregateConfig>} [cfg]  `trustOf` hace falta (si no, lanza)
+   * @returns {Promise<RankedQuestion[]>}
    */
   async function rankQuestions (subject, cfg = {}) {
     const {
@@ -405,11 +494,14 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     } = cfg
     const credibility = makeCredibility({ trustOf, fetchRatings, myPubkey, maxDepth, decay })
     const { questions } = await getQuestions(subject)
+    /** @type {RankedQuestion[]} */
     const out = []
     for (const q of (questions || [])) {
+      /** @type {Answer[]} */
       let answers = []
       try { answers = (await getAnswers(q.questionId)).answers || [] } catch (_) { answers = [] }
       // Una respuesta por emisor (dedup); quedarse con la más reciente.
+      /** @type {Map<string, Answer>} */
       const byAnswerer = new Map()
       for (const a of answers) {
         if (!a || typeof a.issuer !== 'string') continue
@@ -419,6 +511,7 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
       }
       let weight = 0
       let weightedAnswerers = 0
+      /** @type {RankedQuestion['answers']} */
       const scored = []
       for (const a of byAnswerer.values()) {
         const cred = await credibility(a.issuer, 1, new Set())
@@ -442,7 +535,10 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     return out
   }
 
-  /** Retira MI atestación de UN canal (des-calificar un eje). */
+  /**
+   * Retira MI atestación de UN canal (des-calificar un eje).
+   * @param {{ subject?: string, channel?: string, now?: number }} [input]
+   */
   async function removeChannel ({ subject, channel, now } = {}) {
     if (typeof subject !== 'string' || !subject) throw new Error('subject required')
     if (!isSlug(channel)) throw new Error('invalid channel (slug)')
@@ -466,7 +562,13 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
 
 // Normaliza la entrada de indicadores: mapa {nombre:0..5} y/o `rating` (=confianza).
 // Valida nombres (slug corto) y valores (entero 0..5). Máx 12 indicadores.
+/**
+ * @param {unknown} indicators
+ * @param {unknown} rating
+ * @returns {Indicators}
+ */
 function normalizeIndicators (indicators, rating) {
+  /** @type {Record<string, unknown>} */
   const out = {}
   if (typeof rating === 'number') out.confianza = rating
   if (indicators && typeof indicators === 'object') {
@@ -476,18 +578,25 @@ function normalizeIndicators (indicators, rating) {
     }
   }
   for (const k of Object.keys(out)) {
-    if (!Number.isInteger(out[k]) || out[k] < 0 || out[k] > 5) throw new Error(`indicator ${k}: integer 0..5 required`)
+    const v = /** @type {number} */ (out[k])
+    if (!Number.isInteger(v) || v < 0 || v > 5) throw new Error(`indicator ${k}: integer 0..5 required`)
   }
-  return Object.fromEntries(Object.entries(out).slice(0, 12))
+  // Aquí ya son todos enteros 0..5 (lo de arriba lanza si no).
+  return /** @type {Indicators} */ (Object.fromEntries(Object.entries(out).slice(0, 12)))
 }
 
 // Mapa de indicadores de una atestación, con compat: si sólo trae `rating`
 // (cliente viejo), lo expone como { confianza: rating }.
+/**
+ * @param {Partial<Attestation>} a
+ * @returns {Indicators}  lo que trae (quien lo lee igual mira que cada valor sea número)
+ */
 function attIndicators (a) {
   if (a.indicators && typeof a.indicators === 'object') return a.indicators
   if (typeof a.rating === 'number') return { confianza: a.rating }
   return {}
 }
+/** @param {Partial<Attestation>} a */
 function attTrust (a) {
   const ind = attIndicators(a)
   return typeof ind.confianza === 'number' ? ind.confianza : null
@@ -507,12 +616,13 @@ function attTrust (a) {
  * orden de claves no está garantizado y una respuesta puede mezclar las
  * serializaciones de la tabla nueva y la legacy).
  *
- * @param {Array} attestations  las de `getRatings(subject).attestations`
+ * @param {Attestation[]} attestations  las de `getRatings(subject).attestations`
  * @param {string} me  mi pubkey (JWK serializado)
  * @returns {Record<string, number>} p.ej. { confianza: 5, afinidad: 5 } — {} si no califiqué
  */
 export function myIndicators (attestations, me) {
   if (!Array.isArray(attestations) || !me) return {}
+  /** @type {Record<string, number>} */
   const out = {}
   for (const a of attestations) {
     if (!a || typeof a.issuer !== 'string' || !samePubkey(a.issuer, me)) continue
@@ -533,20 +643,29 @@ export function myIndicators (attestations, me) {
  * Un emisor con confianza directa `trustOf(pk)>0` vale eso; si no, se camina el
  * grafo (quién, de tu red, avala a pk), anclado SIEMPRE en `confianza`, con
  * decaimiento por salto y tope `maxDepth`; por debajo de eso vale 0.
+ *
+ * @param {{ trustOf?: AggregateConfig['trustOf'], fetchRatings?: FetchRatings, myPubkey?: string | null,
+ *           maxDepth?: number, decay?: number }} o  `trustOf` y `fetchRatings` hacen falta (si no, lanza)
+ * @returns {Credibility}
  */
 function makeCredibility ({ trustOf, fetchRatings, myPubkey = null, maxDepth = 2, decay = 0.5 }) {
   if (typeof trustOf !== 'function') throw new Error('makeCredibility: trustOf is required')
   if (typeof fetchRatings !== 'function') throw new Error('makeCredibility: fetchRatings is required')
+  /** @type {Map<string, number>} */
   const credCache = new Map() // issuerId -> credibility
-  async function credibility (pk, depth = 1, visited = new Set()) {
+  // Una flecha y no una función declarada: así el tipo sabe que `trustOf` y `fetchRatings`
+  // ya pasaron las comprobaciones de arriba.
+  /** @type {Credibility} */
+  const credibility = async (pk, depth = 1, visited = new Set()) => {
     const id = pubkeyId(pk)
-    if (credCache.has(id)) return credCache.get(id)
+    if (credCache.has(id)) return /** @type {number} */ (credCache.get(id))
     if (myPubkey && samePubkey(pk, myPubkey)) { credCache.set(id, 1); return 1 }
     const direct = await trustOf(pk)
     if (direct != null && direct > 0) { credCache.set(id, direct); return direct }
     if (depth >= maxDepth) { credCache.set(id, 0); return 0 }
     // Transitiva: ¿quién, de los que YO podría rastrear, avala a pk?
     let best = 0
+    /** @type {Attestation[]} */
     let atts = []
     try { atts = await fetchRatings(pk) } catch (_) { atts = [] }
     for (const a of atts) {
@@ -578,7 +697,9 @@ function makeCredibility ({ trustOf, fetchRatings, myPubkey = null, maxDepth = 2
  * `getRatingsForSubject(pk)->{mine,endorsements}`). El paquete NO depende de
  * identity: se la inyectás (duck-typing).
  *
- * @returns {{ client, rate, reputationOf, getRatings, removeRating, trustOf }}
+ * @param {import('./types.js').VaultIdentity} identity
+ * @param {{ baseUrl?: string, fetch?: typeof fetch }} [opts]
+ * @returns {import('./types.js').VaultReputation}
  */
 export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
   if (!identity || typeof identity.signData !== 'function') {
@@ -614,6 +735,10 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
 
   // Mi confianza directa en pk, desde el web-of-trust LOCAL: 0..1, o null si no
   // tengo opinión propia. (Para mí mismo, aggregateTrust ya asigna 1 vía myPubkey.)
+  /**
+   * @param {string} pk
+   * @returns {Promise<number | null>}
+   */
   async function trustOf (pk) {
     try {
       const r = await identity.getRatingsForSubject(pk)
@@ -628,6 +753,9 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
    *  - un mapa { confianza: 5, afinidad: 3, ... } (multiindicador).
    * Guarda la CONFIANZA en el vault local (web-of-trust) y atesta el mapa
    * completo, firmado, en el registro.
+   * @param {string} subject
+   * @param {number | Indicators} valueOrIndicators
+   * @param {{ notes?: string, receipt?: Receipt }} [opts]
    */
   async function rate (subject, valueOrIndicators, { notes, receipt } = {}) {
     const indicators = typeof valueOrIndicators === 'number'
@@ -644,16 +772,26 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
     const results = await Promise.all(channels.map(ch =>
       client.rate({ subject, channel: ch, value: indicators[ch], notes, receipt }).catch(e => ({ error: e }))
     ))
-    const ok = results.every(r => r && r.ok)
-    const txBound = results.some(r => r && r.txBound)
+    const ok = results.every(r => r && 'ok' in r && r.ok)
+    const txBound = results.some(r => r && 'txBound' in r && r.txBound)
     return { ok, txBound }
   }
-  /** Califica UN canal independiente (p.ej. 'fairplay'). */
+  /**
+   * Califica UN canal independiente (p.ej. 'fairplay').
+   * @param {string} subject
+   * @param {string} channel
+   * @param {number} value
+   * @param {{ notes?: string, receipt?: Receipt }} [opts]
+   */
   function rateChannel (subject, channel, value, opts = {}) { return client.rate({ subject, channel, value, ...opts }) }
 
-  /** Reputación de un peer ponderada por MI web-of-trust (anti-sybil). Para el badge. */
+  /**
+   * Reputación de un peer ponderada por MI web-of-trust (anti-sybil). Para el badge.
+   * @param {string} subject
+   * @param {Partial<AggregateConfig>} [opts]
+   */
   async function reputationOf (subject, opts = {}) {
-    return client.aggregateTrust(subject, { trustOf, myPubkey: await myPubkey(), ...opts })
+    return client.aggregateTrust(subject, { trustOf, myPubkey: (await myPubkey()) ?? undefined, ...opts })
   }
 
   /**
@@ -661,6 +799,7 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
    * Para repoblar mis propios controles (estrellas) al abrir/recargar. Usalo en
    * vez de leer `getRatings(...).attestations` a mano: cada atestación trae UN
    * solo eje (ver `myIndicators`).
+   * @param {string} subject
    */
   async function myIndicatorsFor (subject) {
     const me = await myPubkey()
@@ -671,22 +810,59 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
 
   // ELO: consultar el de un jugador y publicar un resultado co-firmado.
   // Indicadores derivados. eloOf devuelve {elo,games} por compat con consumidores.
+  /**
+   * @param {string} player
+   * @param {string} indicator
+   * @param {string} [scope]
+   */
   async function derivedOf (player, indicator, scope) { return client.getDerived(player, indicator, scope) }
+  /**
+   * @param {string} player
+   * @param {string} [scope]
+   */
   async function eloOf (player, scope = 'chess') {
     const d = await client.getDerived(player, 'elo', scope)
     return d ? { elo: d.value, games: d.count } : null
   }
+  /** @param {CoSignedEvent} coSigned */
   function reportResult (coSigned) { return client.reportEvent(coSigned) }
 
   // Preguntas/respuestas + credibilidad, pre-cableados con MI web-of-trust.
-  async function credibilityOf (pk, opts = {}) { return client.credibilityOf(pk, { trustOf, myPubkey: await myPubkey(), ...opts }) }
+  /**
+   * @param {string} pk
+   * @param {Partial<AggregateConfig>} [opts]
+   */
+  async function credibilityOf (pk, opts = {}) { return client.credibilityOf(pk, { trustOf, myPubkey: (await myPubkey()) ?? undefined, ...opts }) }
+  /**
+   * @param {string} subject
+   * @param {string} text
+   */
   function postQuestion (subject, text) { return client.postQuestion({ subject, text }) }
+  /**
+   * @param {string} questionId
+   * @param {string} text
+   */
   function answer (questionId, text) { return client.postAnswer({ questionId, text }) }
+  /** @param {string} subject */
   function getQuestions (subject) { return client.getQuestions(subject) }
+  /** @param {string} questionId */
   function getAnswers (questionId) { return client.getAnswers(questionId) }
-  async function rankQuestions (subject, opts = {}) { return client.rankQuestions(subject, { trustOf, myPubkey: await myPubkey(), ...opts }) }
+  /**
+   * @param {string} subject
+   * @param {Partial<AggregateConfig>} [opts]
+   */
+  async function rankQuestions (subject, opts = {}) { return client.rankQuestions(subject, { trustOf, myPubkey: (await myPubkey()) ?? undefined, ...opts }) }
+  /**
+   * @param {string} questionId
+   * @param {string} [subject]
+   */
   function removeQuestion (questionId, subject) { return client.removeQuestion({ questionId, subject }) }
+  /** @param {string} questionId */
   function removeAnswer (questionId) { return client.removeAnswer({ questionId }) }
+  /**
+   * @param {string} subject
+   * @param {string} channel
+   */
   function removeChannel (subject, channel) { return client.removeChannel({ subject, channel }) }
 
   return {
@@ -702,7 +878,13 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
 
 // ----- util -----
 
+/**
+ * El JSON de la respuesta, o lanza con el `error` del registro.
+ * @param {Response} res
+ * @returns {Promise<any>}  la forma la da cada ruta del registro (ver los tipos de cada método)
+ */
 async function handle (res) {
+  /** @type {any} */  // el JSON del registro, tal como llega
   let body = null
   try { body = await res.json() } catch (_) {}
   if (!res.ok) {
@@ -712,10 +894,18 @@ async function handle (res) {
   return body
 }
 
+/** @param {number} n */
 function clamp01 (n) { return Math.max(0, Math.min(1, n)) }
+/** @param {number} n */
 function round3 (n) { return Math.round(n * 1000) / 1000 }
 
-// Compara dos pubkeys JWK string por sus componentes (x,y), ignorando orden de claves.
+/**
+ * Compara dos pubkeys JWK string por sus componentes (x,y), ignorando orden de claves.
+ * Lo que no sea un JWK se compara tal cual.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
 export function samePubkey (a, b) {
   try {
     const ja = JSON.parse(a), jb = JSON.parse(b)
@@ -723,7 +913,12 @@ export function samePubkey (a, b) {
   } catch (_) { return a === b }
 }
 
-// Identificador estable de una pubkey (para dedup/cycle-detection en el cliente).
+/**
+ * Identificador estable de una pubkey (para dedup/cycle-detection en el cliente).
+ * Lo que no sea un JWK vale su propio texto.
+ * @param {string} jwkString
+ * @returns {string}
+ */
 export function pubkeyId (jwkString) {
   try {
     const j = JSON.parse(jwkString)

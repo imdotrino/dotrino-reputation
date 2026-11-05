@@ -6,14 +6,25 @@
 
 const crypto = require('node:crypto');
 
+/**
+ * @param {unknown} value
+ * @returns {string}  (con `undefined` suelto, `JSON.stringify` da `undefined`, como siempre)
+ */
 function canonicalStringify(value) {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (value === null || typeof value !== 'object') return /** @type {string} */ (JSON.stringify(value));
     if (Array.isArray(value)) return '[' + value.map(canonicalStringify).join(',') + ']';
-    const keys = Object.keys(value).sort();
-    return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalStringify(value[k])).join(',') + '}';
+    const obj = /** @type {Record<string, unknown>} */ (value);
+    const keys = Object.keys(obj).sort();
+    return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalStringify(obj[k])).join(',') + '}';
 }
 
 // Verifica que `signatureB64` es una firma válida de `data` hecha por `signerJwkString`.
+/**
+ * @param {unknown} data
+ * @param {unknown} signatureB64
+ * @param {unknown} signerJwkString
+ * @returns {boolean}
+ */
 function verifySignature(data, signatureB64, signerJwkString) {
     try {
         if (!data || typeof data !== 'object') return false;
@@ -47,6 +58,7 @@ function verifySignature(data, signatureB64, signerJwkString) {
  *
  * Se importa dinámicamente porque el pilar es ESM y este servidor es CommonJS.
  */
+/** @type {typeof import('@dotrino/identity/assertion') | null} */
 let pillarMod = null;
 async function pillar() {
     if (!pillarMod) pillarMod = await import('@dotrino/identity/assertion');
@@ -57,6 +69,15 @@ async function pillar() {
  * `expectedProfileId` es a nombre de QUIÉN debe ir la firma. Por omisión el `issuer` del
  * sobre, que es el caso de una atestación; en un evento co-firmado son los dos jugadores
  * (`data.a` y `data.b`), y por eso se puede decir desde fuera en vez de estar clavado.
+ */
+/**
+ * @param {Record<string, any>} data  el sobre ya parseado (`data.issuer` es a nombre de quién va por omisión)
+ * @param {string | undefined} signature  la comprueba el pilar
+ * @param {unknown} signer
+ * @param {unknown} chain
+ * @param {unknown} audience
+ * @param {string} [expectedProfileId]
+ * @returns {Promise<boolean>}
  */
 async function verifySignedBy(data, signature, signer, chain, audience, expectedProfileId = undefined) {
     // SIN CADENA no se puede juzgar, y se dice que no en vez de caer a lo de antes: aceptar
@@ -76,6 +97,10 @@ async function verifySignedBy(data, signature, signer, chain, audience, expected
     } catch (_) { return false; }
 }
 
+/**
+ * @param {string} jwkString
+ * @returns {string}
+ */
 function pubkeyId(jwkString) {
     try {
         const j = JSON.parse(jwkString);
@@ -86,18 +111,28 @@ function pubkeyId(jwkString) {
     }
 }
 
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
 function samePubkey(a, b) {
     try { const ja = JSON.parse(a), jb = JSON.parse(b); return ja.x === jb.x && ja.y === jb.y && ja.crv === jb.crv; }
     catch (_) { return a === b; }
 }
 
 // sha256 hex de una cadena (id determinista de pregunta/respuesta, etc.).
+/** @param {unknown} s */
 function sha256hex(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
 
 /**
  * Valida un recibo co-firmado de transacción: { a, b, ts, sigA, sigB }, donde
  * sigA firma {op:'receipt',a,b,ts} con la clave a, y sigB con la clave b.
  * Devuelve true sólo si AMBAS firmas son válidas y {a,b} == {issuer,subject}.
+ * @param {any} receipt  lo que llegó en el sobre, sin validar: aquí se comprueba campo a campo
+ * @param {string} issuer
+ * @param {string} subject
+ * @returns {Promise<boolean>}
  */
 async function verifyReceipt(receipt, issuer, subject) {
     if (!receipt || typeof receipt !== 'object') return false;
@@ -112,6 +147,12 @@ async function verifyReceipt(receipt, issuer, subject) {
     // cadena de cada firmante: firma el aparato y el recibo es entre dos personas, así que
     // sin ella una partida jugada desde el teléfono no podía respaldar una calificación.
     const payload = { op: 'receipt', a, b, ts };
+    /**
+     * @param {unknown} sig
+     * @param {unknown} signer
+     * @param {unknown} chain
+     * @param {string} who
+     */
     const half = async (sig, signer, chain, who) => {
         if (typeof sig !== 'string' || typeof signer !== 'string') return false;
         if (!Array.isArray(chain) || !chain.length) return false;
