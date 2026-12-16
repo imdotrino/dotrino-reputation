@@ -15,6 +15,9 @@
 //   PUT    /answers    publica/reemplaza la propia respuesta a una pregunta
 //   DELETE /answers    retira la propia respuesta (tombstone firmado)
 //   GET    /answers?question=<id>    respuestas crudas a una pregunta (pública)
+//   PUT    /verifications  un verificador da fe de que el sujeto controla una cuenta (op:'verify')
+//   DELETE /verifications  la deshace (op:'unverify'): la firma el sujeto o el verificador
+//   GET    /verifications?subject=<ref>  verificaciones vigentes de un sujeto (pública)
 //   GET    /health
 
 const http = require('node:http');
@@ -492,6 +495,74 @@ function rateLimited(req, res, cls, now) {
     return true;
 }
 
+// ── Verificaciones: op:'verify' y op:'unverify' ─────────────────────────────
+// El handle NO viaja: verificado ≠ revelar. El registro guarda solo que el verificador
+// (`issuer`) da fe de que `subject` controla una cuenta en `channel`.
+const CLAIMS = new Set(['controls', 'member']);
+
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
+async function handlePutVerification(req, res, now) {
+    const { data, signature, signer, chain } = (await readBody(req)) || {};
+    if (!data || typeof data !== 'object' || data.op !== 'verify') return send(res, 400, { error: 'op must be "verify"' });
+    if (typeof data.issuer !== 'string' || typeof data.subject !== 'string')
+        return send(res, 400, { error: 'issuer and subject required (JWK)' });
+    if (samePubkey(data.issuer, data.subject)) return send(res, 400, { error: 'a verifier cannot verify itself' });
+    if (!isSlug(data.channel)) return send(res, 400, { error: 'invalid channel (slug a-z0-9_)' });
+    if (!CLAIMS.has(data.claim)) return send(res, 400, { error: 'claim must be "controls" or "member"' });
+    if ('handle' in data || 'reveal' in data) return send(res, 400, { error: 'the registry does not store the handle' });
+    if (!isForMe(data)) return send(res, 401, { error: 'audience missing or for another service' });
+    if (!await verifySignedBy(data, signature, signer, chain, data.aud))
+        return send(res, 401, { error: 'invalid signature or a chain that does not prove the identity' });
+    if (!freshEnough(data.ts, now)) return send(res, 401, { error: 'envelope expired or clock out of range' });
+    await db.upsertVerification({
+        issuerId: pubkeyId(data.issuer), subjectId: pubkeyId(data.subject), channel: data.channel,
+        issuer: data.issuer, subject: data.subject, claim: data.claim, data,
+        signature: /** @type {string} */ (signature),
+        signer: typeof signer === 'string' ? signer : null,
+        chain: Array.isArray(chain) ? chain : null,
+        ts: data.ts, updatedAt: now
+    });
+    return send(res, 200, { ok: true });
+}
+
+/**
+ * @param {Req} req
+ * @param {Res} res
+ * @param {number} now
+ */
+async function handleDeleteVerification(req, res, now) {
+    const { data, signature, signer, chain } = (await readBody(req)) || {};
+    if (!data || typeof data !== 'object' || data.op !== 'unverify') return send(res, 400, { error: 'op must be "unverify"' });
+    if (typeof data.issuer !== 'string' || typeof data.subject !== 'string' || typeof data.verifier !== 'string')
+        return send(res, 400, { error: 'issuer, subject and verifier required (JWK)' });
+    if (!isSlug(data.channel)) return send(res, 400, { error: 'invalid channel (slug a-z0-9_)' });
+    // Solo dos pueden deshacer un enlace: el verificado y quien lo verificó.
+    if (!samePubkey(data.issuer, data.subject) && !samePubkey(data.issuer, data.verifier))
+        return send(res, 403, { error: 'only the verified identity or its verifier can undo a verification' });
+    if (!isForMe(data)) return send(res, 401, { error: 'audience missing or for another service' });
+    if (!await verifySignedBy(data, signature, signer, chain, data.aud))
+        return send(res, 401, { error: 'invalid signature or a chain that does not prove the identity' });
+    if (!freshEnough(data.ts, now)) return send(res, 401, { error: 'envelope expired or clock out of range' });
+    const removed = await db.deleteVerification(pubkeyId(data.verifier), pubkeyId(data.subject), data.channel, data.ts);
+    return send(res, 200, { ok: true, removed });
+}
+
+/**
+ * @param {Res} res
+ * @param {URL} url
+ */
+async function handleGetVerifications(res, url) {
+    const subject = url.searchParams.get('subject');
+    if (!subject) return send(res, 400, { error: 'subject required (pubkey JWK)' });
+    let limit = Number(url.searchParams.get('limit') || 100);
+    limit = Math.max(1, Math.min(MAX_QUERY_LIMIT, limit || 100));
+    return send(res, 200, { verifications: await db.verificationsForSubject(pubkeyId(subject), limit) });
+}
+
 const server = http.createServer(async (req, res) => {
     const now = Date.now();
     try {
@@ -521,6 +592,14 @@ const server = http.createServer(async (req, res) => {
             if (req.method === 'PUT') return await handlePutAnswer(req, res, now);
             if (req.method === 'DELETE') return await handleDeleteAnswer(req, res, now);
             if (req.method === 'GET') return await handleGetAnswers(req, res, url);
+            return send(res, 405, { error: 'method not allowed' });
+        }
+
+        if (url.pathname === '/verifications') {
+            if (rateLimited(req, res, req.method === 'GET' ? 'read' : 'write', now)) return;
+            if (req.method === 'PUT') return await handlePutVerification(req, res, now);
+            if (req.method === 'DELETE') return await handleDeleteVerification(req, res, now);
+            if (req.method === 'GET') return await handleGetVerifications(res, url);
             return send(res, 405, { error: 'method not allowed' });
         }
 

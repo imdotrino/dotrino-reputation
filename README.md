@@ -203,6 +203,9 @@ const ranked = await rep.rankQuestions(subject)
 | `PUT` | `/answers` | sobre firmado | publica/reemplaza la propia respuesta |
 | `DELETE` | `/answers` | sobre firmado | retira la propia respuesta |
 | `GET` | `/answers?question=<id>` | pública | respuestas crudas a una pregunta |
+| `PUT` | `/verifications` | sobre firmado por el verificador | `op:'verify'`: da fe de que el sujeto controla una cuenta en un servicio (`channel`). **Sin el handle**: verificado ≠ revelar |
+| `DELETE` | `/verifications` | sobre firmado por el verificado o el verificador | `op:'unverify'`: deshace las de (verificador, sujeto, servicio) firmadas hasta su `ts` |
+| `GET` | `/verifications?subject=<ref>` | pública | verificaciones vigentes de un sujeto, como sobres firmados |
 | `GET` | `/health` | — | liveness |
 
 Ver [`server/`](./server) y [`DEPLOY.md`](./DEPLOY.md). **Independiente de geo**:

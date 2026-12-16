@@ -134,6 +134,9 @@ export interface ReputationClient {
   removeRating (input: { subject: string; now?: number }): Promise<{ ok: true }>
   /** Retira MI atestación de UN canal (des-calificar un eje). */
   removeChannel (input: { subject: string; channel: string; now?: number }): Promise<{ ok: true }>
+  verify (input: { subject: string; channel: string; claim?: 'controls' | 'member'; now?: number }): Promise<{ ok: true }>
+  unverify (input: { subject: string; verifier: string; channel: string; now?: number }): Promise<{ ok: true; removed: number }>
+  getVerifications (subject: string): Promise<{ verifications: SignedVerification[] }>
   getRatings (subject: string): Promise<{ attestations: Attestation[] }>
   aggregateTrust (subject: string, cfg: AggregateConfig): Promise<AggregateResult>
   /** Credibilidad de la opinión de `pk` para MÍ en [0,1] (peso anti-sybil standalone). */
@@ -178,6 +181,9 @@ export interface VaultReputation {
   rateChannel (subject: string, channel: string, value: number, opts?: { notes?: string; receipt?: Receipt }): Promise<{ ok: true; channel: string; txBound: boolean }>
   /** Des-calificar un eje (retira mi atestación de ese canal). */
   removeChannel (subject: string, channel: string): Promise<{ ok: true }>
+  verify: ReputationClient['verify']
+  unverify: ReputationClient['unverify']
+  getVerifications: ReputationClient['getVerifications']
   /** Credibilidad de `pk` para MÍ en [0,1], pre-cableada con mi web-of-trust. */
   credibilityOf (pk: string, opts?: Partial<AggregateConfig>): Promise<number>
   /**
@@ -218,3 +224,11 @@ export interface VaultIdentity {
   setRating? (pk: string, rating: number, notes?: string): Promise<unknown>
 }
 
+
+/** Una verificación tal como la sirve el registro: el sobre firmado, sin el handle. */
+export interface SignedVerification {
+  data: { op: 'verify'; issuer: string; subject: string; channel: string; claim: 'controls' | 'member'; ts: number; aud: string }
+  signature: string
+  signer?: string
+  chain?: unknown[]
+}

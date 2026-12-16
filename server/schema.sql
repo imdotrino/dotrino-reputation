@@ -130,3 +130,26 @@ CREATE TABLE IF NOT EXISTS answers (
     PRIMARY KEY (question_id, issuer_id)
 );
 CREATE INDEX IF NOT EXISTS idx_answers_question ON answers (question_id);
+
+-- ── VERIFICACIONES (op:'verify') ────────────────────────────────────────────
+-- Un verificador (`issuer`) da fe de que `subject` controla una cuenta en un servicio
+-- (`channel`: 'tiktok', 'github'…). NO se guarda el handle: verificado ≠ revelar. El
+-- vínculo cuenta↔perfil lo guarda el verificador, no el registro.
+-- Una vigente por (verificador, sujeto, servicio). Se deshace con op:'unverify', que
+-- firma el sujeto o el verificador, y borra las firmadas hasta su `ts`.
+CREATE TABLE IF NOT EXISTS verifications (
+    issuer_id  TEXT NOT NULL,                -- sha256(JWK del verificador)
+    subject_id TEXT NOT NULL,                -- sha256(JWK del verificado)
+    channel    TEXT NOT NULL,                -- servicio
+    issuer     TEXT NOT NULL,
+    subject    TEXT NOT NULL,
+    claim      TEXT NOT NULL,                -- 'controls' | 'member'
+    data       JSONB NOT NULL,               -- el sobre firmado tal cual, para que cualquiera lo re-compruebe
+    signature  TEXT NOT NULL,
+    signer     TEXT,                         -- la llave que firmó (el aparato del verificador)
+    chain      JSONB,                        -- la cadena que prueba que el aparato habla por `issuer`
+    ts         BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (issuer_id, subject_id, channel)
+);
+CREATE INDEX IF NOT EXISTS idx_verifications_subject ON verifications (subject_id);

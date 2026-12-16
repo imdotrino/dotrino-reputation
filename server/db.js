@@ -326,6 +326,50 @@ async function deleteAnswer(questionId, issuerId) {
     return rowCount ?? 0;
 }
 
+// ── Verificaciones (op:'verify') ────────────────────────────────────────────
+/**
+ * @param {{ issuerId: string, subjectId: string, channel: string, issuer: string, subject: string, claim: string, data: object, signature: string, signer: string | null, chain: unknown[] | null, ts: number, updatedAt: number }} v
+ */
+async function upsertVerification(v) {
+    await db().query(
+        `INSERT INTO verifications
+            (issuer_id, subject_id, channel, issuer, subject, claim, data, signature, signer, chain, ts, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::jsonb,$11,$12)
+         ON CONFLICT (issuer_id, subject_id, channel) DO UPDATE SET
+            claim = EXCLUDED.claim, data = EXCLUDED.data, signature = EXCLUDED.signature,
+            signer = EXCLUDED.signer, chain = EXCLUDED.chain, ts = EXCLUDED.ts, updated_at = EXCLUDED.updated_at
+         WHERE verifications.ts <= EXCLUDED.ts`,
+        [v.issuerId, v.subjectId, v.channel, v.issuer, v.subject, v.claim, JSON.stringify(v.data),
+         v.signature, v.signer, v.chain ? JSON.stringify(v.chain) : null, v.ts, v.updatedAt]
+    );
+}
+
+/**
+ * Deshace las verificaciones de (verificador, sujeto, servicio) firmadas hasta `ts`.
+ * @param {string} issuerId
+ * @param {string} subjectId
+ * @param {string} channel
+ * @param {number} ts
+ * @returns {Promise<number>}  cuántas borró
+ */
+async function deleteVerification(issuerId, subjectId, channel, ts) {
+    const { rowCount } = await db().query(
+        'DELETE FROM verifications WHERE issuer_id=$1 AND subject_id=$2 AND channel=$3 AND ts <= $4',
+        [issuerId, subjectId, channel, ts]);
+    return rowCount ?? 0;
+}
+
+/**
+ * @param {string} subjectId
+ * @param {number} limit
+ */
+async function verificationsForSubject(subjectId, limit) {
+    const { rows } = await db().query(
+        `SELECT data, signature, signer, chain FROM verifications
+         WHERE subject_id = $1 ORDER BY ts DESC LIMIT $2`, [subjectId, limit]);
+    return rows.map(row => ({ data: row.data, signature: row.signature, signer: row.signer ?? undefined, chain: row.chain ?? undefined }));
+}
+
 async function close() { if (pool) await pool.end(); pool = null; }
 
 module.exports = {
@@ -333,5 +377,6 @@ module.exports = {
     upsertAttestation, deleteAttestation, deleteAttestationsForPair, attestationsForSubject,
     getDerived, insertEventAndApply, isDerivedIndicator, nextElo,
     upsertQuestion, questionsForSubject, questionExists, deleteQuestion,
-    upsertAnswer, answersForQuestion, deleteAnswer, close
+    upsertAnswer, answersForQuestion, deleteAnswer,
+    upsertVerification, deleteVerification, verificationsForSubject, close
 };

@@ -1,7 +1,7 @@
 import type { ReputationClientOptions, ReputationClient, VaultReputation, VaultIdentity, Attestation } from './types.js'
 
 export type {
-  SignDataResult, ReputationClientOptions, Receipt, Attestation, Indicators, PublishRatingInput, IndicatorScore, AggregateConfig, AggregateResult, Question, Answer, RankedQuestion, CoSignedEvent, ReportEventResult, ReputationClient, DerivedEntry, EloEntry, VaultReputation, VaultIdentity
+  SignDataResult, ReputationClientOptions, Receipt, Attestation, Indicators, PublishRatingInput, IndicatorScore, AggregateConfig, AggregateResult, Question, Answer, RankedQuestion, CoSignedEvent, ReportEventResult, ReputationClient, SignedVerification, DerivedEntry, EloEntry, VaultReputation, VaultIdentity
 } from './types.js'
 
 export function createReputationClient (opts: ReputationClientOptions): ReputationClient

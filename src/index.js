@@ -549,6 +549,48 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     }))
   }
 
+  /**
+   * Doy fe, como VERIFICADOR, de que `subject` controla una cuenta en `channel`. El handle
+   * no viaja: verificado ≠ revelar (el vínculo lo guarda quien verifica).
+   * @param {{ subject?: string, channel?: string, claim?: 'controls' | 'member', now?: number }} [input]
+   * @returns {Promise<{ ok: true }>}
+   */
+  async function verify ({ subject, channel, claim = 'controls', now } = {}) {
+    if (typeof subject !== 'string' || !subject) throw new Error('subject required')
+    if (!isSlug(channel)) throw new Error('invalid channel (slug)')
+    const signed = await signRequest({ op: 'verify', subject, channel, claim, ts: now ?? Date.now() })
+    return handle(await doFetch(`${base}/verifications`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(signed)
+    }))
+  }
+
+  /**
+   * Deshace una verificación. La firma el verificado (quita su enlace) o el verificador
+   * (lo retira). Borra las de (verifier, subject, channel) firmadas hasta ahora.
+   * @param {{ subject?: string, verifier?: string, channel?: string, now?: number }} [input]
+   * @returns {Promise<{ ok: true, removed: number }>}
+   */
+  async function unverify ({ subject, verifier, channel, now } = {}) {
+    if (typeof subject !== 'string' || !subject) throw new Error('subject required')
+    if (typeof verifier !== 'string' || !verifier) throw new Error('verifier required')
+    if (!isSlug(channel)) throw new Error('invalid channel (slug)')
+    const signed = await signRequest({ op: 'unverify', subject, verifier, channel, ts: now ?? Date.now() })
+    return handle(await doFetch(`${base}/verifications`, {
+      method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(signed)
+    }))
+  }
+
+  /**
+   * Verificaciones vigentes de un sujeto, como paquetes firmados (`{ data, signature, signer, chain }`).
+   * Quien las pinta comprueba cada firma y pondera por la confianza en el verificador.
+   * @param {string} subject
+   * @returns {Promise<{ verifications: import('./types.js').SignedVerification[] }>}
+   */
+  async function getVerifications (subject) {
+    if (typeof subject !== 'string' || !subject) throw new Error('subject required')
+    return handle(await doFetch(`${base}/verifications?${new URLSearchParams({ subject }).toString()}`))
+  }
+
   return {
     // PARA QUIÉN firma este cliente. Se expone porque el evento co-firmado del lobby lo
     // necesita ANTES de firmar: el destinatario va dentro de lo que firman las dos partes,
@@ -556,7 +598,8 @@ export function createReputationClient ({ signData, getPublicKeyJwk, baseUrl = D
     audience: aud,
     publishRating, rate, removeRating, removeChannel, getRatings, aggregateTrust,
     credibilityOf, reportEvent, getDerived,
-    postQuestion, postAnswer, getQuestions, getAnswers, removeQuestion, removeAnswer, rankQuestions
+    postQuestion, postAnswer, getQuestions, getAnswers, removeQuestion, removeAnswer, rankQuestions,
+    verify, unverify, getVerifications
   }
 }
 
@@ -872,7 +915,8 @@ export function createVaultReputation (identity, { baseUrl, fetch: f } = {}) {
     removeChannel,
     rateChannel, eloOf, derivedOf, reportResult,
     credibilityOf, postQuestion, answer, getQuestions, getAnswers, rankQuestions,
-    removeQuestion, removeAnswer
+    removeQuestion, removeAnswer,
+    verify: client.verify, unverify: client.unverify, getVerifications: client.getVerifications
   }
 }
 
